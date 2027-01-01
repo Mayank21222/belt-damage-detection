@@ -11,12 +11,12 @@ Usage:
     python evaluate.py --pred_dir <folder_with_detections_json> \
                        --gt_dir <folder_with_gt_yolo_labels> \
                        --img_dir <folder_with_images> \
-                       [--iou_range 0.5 0.95 0.05]
+                       [--iou_start 0.5 --iou_end 0.95 --iou_step 0.05]
 
     Or run against the model directly:
     python evaluate.py --model <path_to_best.pt> \
                        --data_yaml <path_to_data.yaml> \
-                       [--split val]
+                       [--split val] [--conf 0.3] [--imgsz 640]
 """
 
 import os
@@ -93,8 +93,11 @@ def load_yolo_labels(label_path, img_w, img_h):
             parts = line.strip().split()
             if len(parts) < 5:
                 continue
-            class_id = int(parts[0])
-            cx, cy, bw, bh = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+            try:
+                class_id = int(float(parts[0]))
+                cx, cy, bw, bh = (float(v) for v in parts[1:5])
+            except ValueError:
+                continue
             x1 = (cx - bw / 2) * img_w
             y1 = (cy - bh / 2) * img_h
             x2 = (cx + bw / 2) * img_w
@@ -120,6 +123,12 @@ def load_detections_json(json_path):
 
 def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0.95, iou_step=0.05):
     """Evaluate all prediction JSONs against ground truth labels."""
+    if not os.path.isdir(gt_dir):
+        print(f"ERROR: Ground-truth label directory not found: {gt_dir}")
+        return None
+    if iou_step <= 0 or iou_end < iou_start:
+        print("ERROR: invalid IoU range")
+        return None
     thresholds = np.arange(iou_start, iou_end + iou_step / 2, iou_step)
 
     all_tp = {t: 0 for t in thresholds}
@@ -129,6 +138,7 @@ def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0
     gt_files = [f for f in os.listdir(gt_dir) if f.endswith(".txt")]
     matched_count = 0
     total_count = 0
+    total_predictions = 0
 
     for gt_file in sorted(gt_files):
         base_name = os.path.splitext(gt_file)[0]
@@ -149,6 +159,7 @@ def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0
         pred_boxes = load_detections_json(json_path)
 
         total_count += 1
+        total_predictions += len(pred_boxes)
         if pred_boxes:
             matched_count += 1
 
@@ -163,8 +174,10 @@ def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0
             all_fn[t] += fn
 
     per_threshold_f1 = {}
+    f1_values = []
     for t in thresholds:
         f1 = compute_f1(all_tp[t], all_fp[t], all_fn[t])
+        f1_values.append(f1)
         per_threshold_f1[round(float(t), 2)] = {
             "f1": round(f1, 4),
             "precision": round(all_tp[t] / (all_tp[t] + all_fp[t] + 1e-10), 4),
@@ -174,12 +187,15 @@ def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0
             "fn": all_fn[t],
         }
 
-    mf1 = np.mean([v["f1"] for v in per_threshold_f1.values()])
+    # Average unrounded per-threshold F1 scores to avoid accumulating rounding error.
+    mf1 = float(np.mean(f1_values)) if f1_values else 0.0
+    total_gt_boxes = all_tp[thresholds[0]] + all_fn[thresholds[0]] if len(thresholds) else 0
 
     results = {
-        "mF1@0.5-0.95": round(float(mf1), 4),
+        "mF1@0.5-0.95": round(mf1, 4),
         "per_threshold": per_threshold_f1,
-        "total_gt_boxes": sum(all_tp[t] + all_fn[t] for t in thresholds) // len(thresholds),
+        "total_gt_boxes": total_gt_boxes,
+        "total_predictions": total_predictions,
         "total_images": total_count,
         "images_with_predictions": matched_count,
     }
@@ -187,63 +203,119 @@ def evaluate_detections(pred_dir, gt_dir, img_dir=None, iou_start=0.5, iou_end=0
     return results
 
 
-def evaluate_model(model_path, data_yaml_path, split="val"):
+def _resolve_dataset_root(data_config, data_yaml_path):
+    """Resolve dataset root from data.yaml, respecting its optional `path` key."""
+    yaml_dir = os.path.dirname(os.path.abspath(data_yaml_path))
+    raw_path = data_config.get("path")
+    if not raw_path:
+        return yaml_dir
+    raw_path = os.path.expanduser(str(raw_path))
+    if os.path.isabs(raw_path):
+        return raw_path
+    # Prefer paths relative to the YAML file (portable across machines), and
+    # fall back to CWD-relative paths for Ultralytics compatibility.
+    yaml_relative = os.path.normpath(os.path.join(yaml_dir, raw_path))
+    if os.path.exists(yaml_relative) or not os.path.exists(raw_path):
+        return yaml_relative
+    return os.path.abspath(raw_path)
+
+
+def _image_to_label_rel(img_rel):
+    """Map an images/... split path to the corresponding labels/... path."""
+    parts = Path(img_rel).parts
+    if "images" in parts:
+        idx = parts.index("images")
+        return os.path.join(*parts[:idx], "labels", *parts[idx + 1:])
+    return str(img_rel)
+
+
+def _model_imgsz(model, default=640):
+    """Return the training image size stored in a checkpoint, if available."""
+    ckpt = getattr(model, "ckpt", None)
+    if isinstance(ckpt, dict):
+        train_args = ckpt.get("train_args") or {}
+        imgsz = train_args.get("imgsz")
+        if isinstance(imgsz, (int, float)) and imgsz > 0:
+            return int(imgsz)
+    return default
+
+
+def evaluate_model(model_path, data_yaml_path, split="val", conf=0.3, imgsz=None):
     """Run evaluation directly from a trained model on the dataset."""
     from ultralytics import YOLO
-    from PIL import Image
     import yaml
     import tempfile
     import shutil
 
+    if not os.path.exists(data_yaml_path):
+        print(f"ERROR: data.yaml not found: {data_yaml_path}")
+        return None
     with open(data_yaml_path) as f:
-        data_config = yaml.safe_load(f)
+        data_config = yaml.safe_load(f) or {}
 
-    dataset_root = os.path.dirname(os.path.abspath(data_yaml_path))
+    dataset_root = _resolve_dataset_root(data_config, data_yaml_path)
     split_key = "val" if split == "val" else "train"
     img_rel = data_config.get(split_key, f"images/{split}")
-    label_rel = img_rel.replace("images", "labels")
+    if isinstance(img_rel, (list, tuple)):
+        img_rel = img_rel[0]
+    img_rel = str(img_rel)
+    label_rel = _image_to_label_rel(img_rel)
 
-    img_dir = os.path.join(dataset_root, img_rel)
-    gt_dir = os.path.join(dataset_root, label_rel)
+    def resolve_path(value):
+        return value if os.path.isabs(value) else os.path.join(dataset_root, value)
+
+    img_dir = resolve_path(img_rel)
+    gt_dir = resolve_path(label_rel)
 
     if not os.path.isdir(img_dir):
         print(f"ERROR: Image directory not found: {img_dir}")
         return None
+    if not os.path.isdir(gt_dir):
+        print(f"ERROR: Label directory not found: {gt_dir}")
+        return None
 
+    if not os.path.exists(model_path):
+        print(f"ERROR: Model weights not found: {model_path}")
+        return None
     model = YOLO(model_path)
+    if imgsz is None:
+        imgsz = _model_imgsz(model)
 
     tmp_dir = tempfile.mkdtemp()
-    pred_dir = os.path.join(tmp_dir, "predictions")
-    os.makedirs(pred_dir, exist_ok=True)
+    try:
+        pred_dir = os.path.join(tmp_dir, "predictions")
+        os.makedirs(pred_dir, exist_ok=True)
 
-    print(f"Running inference on {split} split...")
-    image_files = [f for f in os.listdir(img_dir) if f.lower().endswith((".jpg", ".jpeg", ".png"))]
+        print(f"Running inference on {split} split...")
+        image_files = sorted(
+            f for f in os.listdir(img_dir) if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        )
 
-    for img_file in image_files:
-        img_path = os.path.join(img_dir, img_file)
-        results = model.predict(source=img_path, conf=0.25, verbose=False)
+        for img_file in image_files:
+            img_path = os.path.join(img_dir, img_file)
+            results = model.predict(source=img_path, conf=conf, imgsz=imgsz, verbose=False)
 
-        detections = {}
-        idx = 1
-        for r in results:
-            for box in r.boxes:
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                cls = int(box.cls[0].item())
-                conf = float(box.conf[0].item())
-                detections[str(idx)] = {
-                    "bbox_coordinates": [round(x1), round(y1), round(x2), round(y2)],
-                    "class": cls,
-                    "confidence": round(conf, 4),
-                }
-                idx += 1
+            detections = {}
+            idx = 1
+            for r in results:
+                for box in r.boxes:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    cls = int(box.cls[0].item())
+                    score = float(box.conf[0].item())
+                    detections[str(idx)] = {
+                        "bbox_coordinates": [round(x1), round(y1), round(x2), round(y2)],
+                        "class": cls,
+                        "confidence": round(score, 4),
+                    }
+                    idx += 1
 
-        base_name = os.path.splitext(img_file)[0]
-        with open(os.path.join(pred_dir, base_name + ".json"), "w") as f:
-            json.dump(detections, f, indent=2)
+            base_name = os.path.splitext(img_file)[0]
+            with open(os.path.join(pred_dir, base_name + ".json"), "w") as f:
+                json.dump(detections, f, indent=2)
 
-    results = evaluate_detections(pred_dir, gt_dir, img_dir)
-    shutil.rmtree(tmp_dir)
-    return results
+        return evaluate_detections(pred_dir, gt_dir, img_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main():
@@ -254,13 +326,20 @@ def main():
     parser.add_argument("--model", type=str, default=None, help="Path to trained model .pt")
     parser.add_argument("--data_yaml", type=str, default=None, help="Path to data.yaml")
     parser.add_argument("--split", type=str, default="val", choices=["val", "train"])
+    parser.add_argument("--conf", type=float, default=0.3, help="Confidence threshold for model inference")
+    parser.add_argument("--imgsz", type=int, default=None,
+                        help="Inference image size (default: checkpoint training size, else 640)")
     parser.add_argument("--iou_start", type=float, default=0.5)
     parser.add_argument("--iou_end", type=float, default=0.95)
     parser.add_argument("--iou_step", type=float, default=0.05)
+    parser.add_argument("--output", type=str, default=None,
+                        help="Path for JSON results (default: eval_results.json next to this script)")
     args = parser.parse_args()
 
     if args.model and args.data_yaml:
-        results = evaluate_model(args.model, args.data_yaml, args.split)
+        results = evaluate_model(
+            args.model, args.data_yaml, args.split, conf=args.conf, imgsz=args.imgsz
+        )
     elif args.pred_dir and args.gt_dir:
         results = evaluate_detections(
             args.pred_dir, args.gt_dir, args.img_dir, args.iou_start, args.iou_end, args.iou_step
@@ -276,13 +355,16 @@ def main():
     print(f"  mF1@0.5-0.95: {results['mF1@0.5-0.95']:.4f}")
     print(f"  Total images: {results['total_images']}")
     print(f"  Images with predictions: {results['images_with_predictions']}")
+    print(f"  Total predictions: {results['total_predictions']}")
     print(f"{'=' * 60}")
     print(f"\n{'Threshold':>10} {'F1':>8} {'Precision':>10} {'Recall':>8} {'TP':>5} {'FP':>5} {'FN':>5}")
     print("-" * 60)
     for t, v in results["per_threshold"].items():
         print(f"  IoU={t:.2f}  {v['f1']:>8.4f}  {v['precision']:>10.4f}  {v['recall']:>8.4f}  {v['tp']:>5}  {v['fp']:>5}  {v['fn']:>5}")
 
-    output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eval_results.json")
+    output_path = args.output or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "eval_results.json"
+    )
     with open(output_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\nResults saved to {output_path}")

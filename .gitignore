@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.cache
+*.npy
+.DS_Store
+runs/
+yolov8*.pt

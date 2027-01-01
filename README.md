@@ -48,8 +48,8 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 │         └──────────┬──────────┘                                 │
 │                    ▼                                            │
 │         ┌─────────────────────┐                                 │
-│         │  YOLOv8 Training    │  • 1280×1280 input              │
-│         │  (train.py)         │  • 100 epochs, cosine LR        │
+│         │  YOLOv8 Training    │  • Configurable input size      │
+│         │  (train.py)         │  • Cosine LR + early stopping   │
 │         │                     │  • Mosaic + Mixup augmentation  │
 │         └──────────┬──────────┘                                 │
 │                    ▼                                            │
@@ -67,28 +67,36 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 
 | Metric | Value |
 |--------|-------|
-| **mF1@0.5-0.95** | **0.5943** |
-| F1 @ IoU=0.50 (deployment threshold) | 0.7240 |
-| Precision @ IoU=0.50 | 0.7365 |
-| Recall @ IoU=0.50 | 0.7120 |
-| Images Processed | 359 |
-| Total Detections | 1,052 |
+| **mF1@0.5-0.95** | **0.3112** |
+| F1 @ IoU=0.50 (deployment threshold) | 0.5025 |
+| Precision @ IoU=0.50 | 0.8427 |
+| Recall @ IoU=0.50 | 0.3580 |
+| Validation Images | 53 |
+| Ground-Truth Boxes | 419 |
+| Total Predictions | 178 |
 
 ### Per-Threshold Performance
 
 | IoU Threshold | F1 | Precision | Recall |
 |---------------|-----|-----------|--------|
-| 0.50 | 0.75 | 0.86 | 0.67 |
-| 0.60 | 0.73 | 0.83 | 0.65 |
-| 0.70 | 0.70 | 0.80 | 0.62 |
-| 0.80 | 0.61 | 0.69 | 0.54 |
-| 0.90 | 0.40 | 0.46 | 0.36 |
+| 0.50 | 0.5025 | 0.8427 | 0.3580 |
+| 0.55 | 0.4925 | 0.8258 | 0.3508 |
+| 0.60 | 0.4858 | 0.8146 | 0.3461 |
+| 0.65 | 0.4556 | 0.7640 | 0.3246 |
+| 0.70 | 0.4188 | 0.7022 | 0.2983 |
+| 0.75 | 0.3250 | 0.5449 | 0.2315 |
+| 0.80 | 0.2211 | 0.3708 | 0.1575 |
+| 0.85 | 0.1240 | 0.2079 | 0.0883 |
+| 0.90 | 0.0670 | 0.1124 | 0.0477 |
+| 0.95 | 0.0201 | 0.0337 | 0.0143 |
 
 ### Interpreting the Metrics
 
-> **For this use case, IoU=0.50 is the deployment threshold.** The goal is to alert a human inspector about potential defects — tight pixel-perfect localization (IoU=0.90+) is not required. At the practical threshold of 0.50, the system achieves **F1=0.75** with **86% precision**, meaning most flagged regions genuinely contain damage.
+> **For this use case, IoU=0.50 is the deployment threshold.** The goal is to alert a human inspector about potential defects — tight pixel-perfect localization (IoU=0.90+) is not required. At the practical threshold of 0.50, the system achieves **F1=0.50** with **84% precision**, meaning flagged regions generally contain damage at the cost of lower recall.
 > 
-> The mF1@0.5-0.95 metric (0.59) averages across all thresholds including strict ones. The drop at 0.90 reflects the inherent difficulty of precise bounding box localization with CV-generated pseudo-labels, not a failure mode relevant to deployment.
+> The mF1@0.5-0.95 metric (0.31) averages across all thresholds including strict ones. The drop at higher IoU thresholds reflects the difficulty of precise bounding box localization with noisy CV-generated pseudo-labels, not a failure mode relevant to deployment.
+>
+> Metrics are reported on the held-out validation split using the corrected pseudo-label dataset. The bundled `model_weights/best.pt` was retrained as YOLOv8n at 320px for 12 epochs after fixing the polygon-scaling bug; higher-resolution/full-epoch training via `train.py` is expected to improve these results further.
 
 ## Technical Highlights
 
@@ -96,31 +104,27 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 Since no damage annotations exist, I developed a CV pipeline to synthesize training data:
 
 ```python
-# Scratch Detection: Local standard deviation anomaly detection
-local_std = cv2.blur(enhanced**2, (31,31)) - cv2.blur(enhanced, (31,31))**2
+# Scratch Detection: local standard deviation anomaly detection
+local_std = np.sqrt(cv2.blur(enhanced**2, (31,31)) - cv2.blur(enhanced, (31,31))**2)
 anomaly_mask = local_std > (mean + 2.5 * std)
 
 # Edge Damage: Gradient + dark region analysis
-sobel_x = cv2.Sobel(img, CV_32F, 1, 0, ksize=3)
+sobel_x = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
 dark_mask = img < percentile(edge_band, 4%)
 ```
 
-### 2. Multi-Scale Detection
-Tested resolutions from 640 to 1280px to balance speed vs accuracy:
+### 2. Resolution Handling
+Training and inference resolutions are configurable. `pipeline.py` and `evaluate.py` automatically read the training image size from the checkpoint metadata, and can be overridden with `--imgsz`:
 
-| Resolution | mF1 | Speed (CPU) |
-|-----------|-----|-------------|
-| 640×640 | 0.52 | ~15 img/sec |
-| 960×960 | 0.57 | ~8 img/sec |
-| 1280×1280 | 0.59 | ~4 img/sec |
+```bash
+python pipeline.py --image_dir path/to/images --output_dir results/ --imgsz 640
+```
 
-### 3. Confidence Threshold Optimization
-Swept thresholds from 0.15 to 0.50 to find optimal operating point:
+### 3. Confidence Threshold Selection
+The default confidence threshold is `0.30` across `pipeline.py` and `evaluate.py`:
 
-```python
-# Best conf=0.30 → mF1=0.5943
-for conf in [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]:
-    mf1 = evaluate(model, conf=conf)
+```bash
+python evaluate.py --model model_weights/best.pt --data_yaml data.yaml --split val --conf 0.30
 ```
 
 ## Project Structure
@@ -129,12 +133,12 @@ for conf in [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]:
 belt_damage_detection/
 ├── prepare_data.py          # Pseudo-label generation + train/val split
 ├── train.py                 # YOLOv8 training with custom augmentations
-├── pipeline.py              # Inference with TTA + belt ROI filtering
+├── pipeline.py              # Inference with optional TTA + belt ROI filtering
 ├── evaluate.py              # mF1@0.5-0.95 metric computation
 ├── data.yaml                # YOLO dataset configuration
 ├── LICENSE                  # MIT License
 ├── model_weights/
-│   └── best.pt              # Trained model (6.2MB)
+│   └── best.pt              # Trained model (5.9MB)
 ├── outputs/                 # 359 annotated images + JSON detections
 ├── dataset_v2/              # Prepared YOLO dataset
 ├── training_data/           # Raw images + belt ROI labels
@@ -145,10 +149,13 @@ belt_damage_detection/
 
 ```bash
 # Install dependencies
-pip install ultralytics opencv-python-headless numpy pillow pyyaml
+pip install -r requirements.txt
 
 # Run inference on new images
 python pipeline.py --image_dir path/to/images --output_dir results/
+
+# Evaluate the model on the validation split
+python evaluate.py --model model_weights/best.pt --data_yaml data.yaml --split val
 
 # Or reproduce training
 python prepare_data.py
@@ -157,7 +164,7 @@ python train.py
 
 ## Tech Stack
 
-- **Model**: YOLOv8s (Ultralytics)
+- **Model**: YOLOv8n (Ultralytics; configurable via `train.py`)
 - **Framework**: PyTorch
 - **Computer Vision**: OpenCV (CLAHE, Sobel, morphological ops)
 - **Evaluation**: Custom mF1@0.5-0.95 implementation

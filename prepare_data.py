@@ -1,9 +1,9 @@
 """
-prepare_data_v2.py — Improved pseudo-label generation for belt damage detection.
+prepare_data.py — Improved pseudo-label generation for belt damage detection.
 
 Improvements over v1:
   1. Tighter bounding boxes (minAreaRect, 5px padding vs 10px)
-  2. Gradient-magnitude used as辅助 (not strict AND) for edge_damage
+  2. Gradient-magnitude used as an auxiliary cue (not strict AND) for edge_damage
   3. Stricter scratch thresholds (2.5/2.7/2.9 vs 2.2/2.5/2.3)
   4. Max-size filter to reject oversized boxes
   5. Better NMS with class-aware IoU=0.5 and max_per_class=8
@@ -26,9 +26,14 @@ def parse_yolo_polygon(label_path):
     with open(label_path) as f:
         line = f.readline().strip()
     parts = line.split()
-    if len(parts) < 7:
+    if len(parts) < 7 or (len(parts) - 1) % 2 != 0:
         return None
-    coords = [float(x) for x in parts[1:]]
+    try:
+        coords = [float(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    if len(coords) < 6 or len(coords) % 2 != 0:
+        return None
     return [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
 
 
@@ -38,8 +43,11 @@ def polygon_to_mask(pts, w, h):
     return mask
 
 
-def scale_pts(pts, scale):
-    return [(x * scale, y * scale) for x, y in pts]
+def scale_pts(pts, scale_x, scale_y=None):
+    """Scale a list of (x, y) points, optionally with independent x/y factors."""
+    if scale_y is None:
+        scale_y = scale_x
+    return [(x * scale_x, y * scale_y) for x, y in pts]
 
 
 def detect_scratches_v2(gray, belt_mask, clahe):
@@ -61,10 +69,12 @@ def detect_scratches_v2(gray, belt_mask, clahe):
         anomaly = (local_std > thresh_val).astype(np.uint8) * 255
         anomaly = cv2.bitwise_and(anomaly, anomaly, mask=belt_mask)
 
+        refined = np.zeros_like(anomaly)
         for ksize in [(40, 1), (1, 40), (25, 25)]:
             k = cv2.getStructuringElement(cv2.MORPH_RECT, ksize)
             opened = cv2.morphologyEx(anomaly, cv2.MORPH_OPEN, k)
-            anomaly = cv2.bitwise_or(anomaly, opened)
+            refined = cv2.bitwise_or(refined, opened)
+        anomaly = refined
 
         k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         anomaly = cv2.dilate(anomaly, k, iterations=3)
@@ -210,9 +220,20 @@ def nms_boxes_v2(dets, iou_thresh=0.5, max_per_class=8):
 
 
 def process_dataset(src_img, src_lbl, out_dir, val_ratio=0.15, seed=42):
+    if not 0 < val_ratio < 1:
+        raise ValueError("val_ratio must be between 0 and 1 (exclusive)")
     np.random.seed(seed)
+    # Rebuild split directories from scratch so stale files/caches from earlier
+    # runs cannot leak into the new dataset.
     for s in ["images/train", "images/val", "labels/train", "labels/val"]:
-        os.makedirs(os.path.join(out_dir, s), exist_ok=True)
+        split_dir = os.path.join(out_dir, s)
+        if os.path.isdir(split_dir):
+            shutil.rmtree(split_dir)
+        os.makedirs(split_dir, exist_ok=True)
+    for cache_name in ["train.cache", "val.cache"]:
+        cache_path = os.path.join(out_dir, "labels", cache_name)
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
 
     clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
     imgs = sorted(f for f in os.listdir(src_img) if f.lower().endswith((".jpg", ".jpeg", ".png")))
@@ -235,18 +256,23 @@ def process_dataset(src_img, src_lbl, out_dir, val_ratio=0.15, seed=42):
             continue
 
         ds = DOWNSCALE
-        w_ds, h_ds = w_full // ds, h_full // ds
+        w_ds, h_ds = max(1, w_full // ds), max(1, h_full // ds)
         img = cv2.resize(img_full, (w_ds, h_ds), interpolation=cv2.INTER_AREA)
-        pts_ds = scale_pts(pts_full, 1.0 / ds)
+        # Polygon coordinates in YOLO labels are normalized to [0, 1], so they
+        # are invariant to image resizing (no scaling by 1 / ds needed).
+        pts_ds = pts_full
         mask = polygon_to_mask(pts_ds, w_ds, h_ds)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
         dets_ds = detect_scratches_v2(gray, mask, clahe) + detect_edge_damage_v2(gray, mask, clahe, pts_ds, w_ds, h_ds)
         dets_ds = nms_boxes_v2(dets_ds)
 
+        # Map downscaled pixel coordinates back to the original image size.
+        scale_x = w_full / w_ds
+        scale_y = h_full / h_ds
         dets = []
         for x1, y1, x2, y2, cls in dets_ds:
-            dets.append((x1 * ds, y1 * ds, x2 * ds, y2 * ds, cls))
+            dets.append((x1 * scale_x, y1 * scale_y, x2 * scale_x, y2 * scale_y, cls))
 
         stats["total"] += 1
         stats["ann"] += len(dets)
@@ -267,6 +293,10 @@ def process_dataset(src_img, src_lbl, out_dir, val_ratio=0.15, seed=42):
 
         if (idx + 1) % 50 == 0:
             print(f"  Processed {idx + 1}/{len(imgs)} images...")
+
+    if not records:
+        print("ERROR: No valid images/labels found; dataset was not created.")
+        return stats
 
     np.random.shuffle(records)
     nv = max(1, int(len(records) * val_ratio))

@@ -44,9 +44,15 @@ def load_belt_roi(label_path, img_w, img_h):
     if not line:
         return None
     parts = line.split()
-    if len(parts) < 7:
+    # At least 3 (x, y) points are required for a polygon.
+    if len(parts) < 7 or (len(parts) - 1) % 2 != 0:
         return None
-    coords = [float(x) for x in parts[1:]]
+    try:
+        coords = [float(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    if len(coords) % 2 != 0 or len(coords) < 6:
+        return None
     pts = np.array(
         [(int(coords[i] * img_w), int(coords[i + 1] * img_h)) for i in range(0, len(coords), 2)],
         dtype=np.int32,
@@ -62,7 +68,7 @@ def create_belt_mask(img_w, img_h, polygon_pts):
 
 
 def mask_image(img, belt_mask):
-    """Apply belt mask to image: black out non-belt regions."""
+    """Apply belt mask to image: replace non-belt regions with neutral gray."""
     masked = img.copy()
     masked[belt_mask == 0] = [128, 128, 128]
     return masked
@@ -113,8 +119,8 @@ def draw_detections(img_pil, detections, font_size=20):
     return img_pil
 
 
-def nms_detections(detections, iou_thresh=0.5):
-    """Apply NMS across all classes."""
+def nms_detections(detections, iou_thresh=0.5, class_aware=True):
+    """Apply NMS across detections (optionally keeping classes separate)."""
     if not detections:
         return []
     dets = sorted(detections, key=lambda d: d["confidence"], reverse=True)
@@ -123,6 +129,8 @@ def nms_detections(detections, iou_thresh=0.5):
         box = d["bbox"]
         overlap = False
         for k in keep:
+            if class_aware and d.get("class", 0) != k.get("class", 0):
+                continue
             kb = k["bbox"]
             ix1 = max(box[0], kb[0]); iy1 = max(box[1], kb[1])
             ix2 = min(box[2], kb[2]); iy2 = min(box[3], kb[3])
@@ -137,8 +145,23 @@ def nms_detections(detections, iou_thresh=0.5):
     return keep
 
 
-def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use_roi=False, tta=False):
+def _model_imgsz(model, default=640):
+    """Return the training image size stored in a checkpoint, if available."""
+    ckpt = getattr(model, "ckpt", None)
+    if isinstance(ckpt, dict):
+        train_args = ckpt.get("train_args") or {}
+        imgsz = train_args.get("imgsz")
+        if isinstance(imgsz, (int, float)) and imgsz > 0:
+            return int(imgsz)
+    return default
+
+
+def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use_roi=False, tta=False,
+                 imgsz=None):
     """Run inference on all images in image_dir."""
+    if not os.path.isdir(image_dir):
+        print(f"ERROR: Image directory not found: {image_dir}")
+        return
     os.makedirs(output_dir, exist_ok=True)
 
     if model_path is None:
@@ -165,15 +188,17 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
 
     print(f"Loading model: {model_path}")
     model = YOLO(model_path)
+    if imgsz is None:
+        imgsz = _model_imgsz(model)
 
     image_files = sorted(
         [f for f in os.listdir(image_dir) if f.lower().endswith((".jpg", ".jpeg", ".png"))]
     )
     print(f"Processing {len(image_files)} images from {image_dir}" + (" (TTA)" if tta else ""))
 
-        labels_dir_default = os.path.join(
-            Path(__file__).resolve().parent, "training_data", "labels"
-        )
+    labels_dir_default = os.path.join(
+        Path(__file__).resolve().parent, "training_data", "labels"
+    )
 
     total_detections = 0
     images_with_detections = 0
@@ -182,9 +207,17 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
         img_path = os.path.join(image_dir, img_file)
         base_name = os.path.splitext(img_file)[0]
 
-        img_pil = Image.open(img_path)
+        try:
+            with Image.open(img_path) as im:
+                img_pil = im.convert("RGB")
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: Skipping unreadable image {img_file}: {exc}")
+            continue
         img_w, img_h = img_pil.size
         img_cv = cv2.imread(img_path)
+        if img_cv is None:
+            print(f"WARNING: Skipping unreadable image {img_file}")
+            continue
 
         belt_mask = None
         if use_roi:
@@ -199,7 +232,9 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
                     polygon = load_belt_roi(label_path, img_w, img_h)
                     if polygon is not None:
                         belt_mask = create_belt_mask(img_w, img_h, polygon)
-                    break
+                        break
+            if belt_mask is None:
+                print(f"WARNING: No valid belt ROI label found for {img_file}; using full image")
 
         if belt_mask is not None:
             masked_cv = mask_image(img_cv, belt_mask)
@@ -207,7 +242,7 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
             masked_cv = img_cv
 
         all_detections = []
-        results = model.predict(source=masked_cv, conf=conf_threshold, verbose=False)
+        results = model.predict(source=masked_cv, conf=conf_threshold, imgsz=imgsz, verbose=False)
         for r in results:
             for box in r.boxes:
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
@@ -220,7 +255,7 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
 
         if tta:
             flipped = cv2.flip(masked_cv, 1)
-            results_flip = model.predict(source=flipped, conf=conf_threshold, verbose=False)
+            results_flip = model.predict(source=flipped, conf=conf_threshold, imgsz=imgsz, verbose=False)
             for r in results_flip:
                 for box in r.boxes:
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
@@ -233,7 +268,7 @@ def run_pipeline(image_dir, output_dir, model_path=None, conf_threshold=0.3, use
                         "bbox": [round(x1_new), round(y1), round(x2_new), round(y2)],
                     })
             flipped_v = cv2.flip(masked_cv, -1)
-            results_flip_v = model.predict(source=flipped_v, conf=conf_threshold, verbose=False)
+            results_flip_v = model.predict(source=flipped_v, conf=conf_threshold, imgsz=imgsz, verbose=False)
             for r in results_flip_v:
                 for box in r.boxes:
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
@@ -288,8 +323,11 @@ def main():
     parser.add_argument("--output_dir", type=str, required=True, help="Output folder")
     parser.add_argument("--model", type=str, default=None, help="Path to model weights")
     parser.add_argument("--conf", type=float, default=0.3, help="Confidence threshold")
+    parser.add_argument("--imgsz", type=int, default=None,
+                        help="Inference image size (default: checkpoint training size, else 640)")
     parser.add_argument("--roi", action="store_true", help="Enable belt ROI masking (off by default)")
-    parser.add_argument("--tta", action="store_true", help="Enable test-time augmentation (h-flip + v-flip)")
+    parser.add_argument("--tta", action="store_true",
+                        help="Enable test-time augmentation (horizontal flip + 180-degree rotation)")
     args = parser.parse_args()
 
     if not os.path.isdir(args.image_dir):
@@ -303,6 +341,7 @@ def main():
         conf_threshold=args.conf,
         use_roi=args.roi,
         tta=args.tta,
+        imgsz=args.imgsz,
     )
 
 
