@@ -23,7 +23,7 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 
 ## Dataset
 
-- **Source**: Industrial conveyor belt surveillance footage (359 images)
+- **Source**: Industrial conveyor belt surveillance footage (359 raw images: 306 train / 53 validation after splitting)
 - **Resolution**: 3840×2160 (4K)
 - **Conditions**: Day and night captures with varying lighting
 - **Annotations**: Belt ROI polygons provided; damage labels generated via CV heuristics
@@ -63,7 +63,9 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-## Results
+## Validation Results
+
+Metrics below are computed with `evaluate.py` on the held-out 53-image validation split (53 of 359 raw images; 306 train / 53 val) using the corrected pseudo-label dataset. `evaluate.py` performs class-agnostic greedy bounding-box matching across IoU thresholds 0.50–0.95 (step 0.05) and reports macro-averaged F1.
 
 | Metric | Value |
 |--------|-------|
@@ -74,6 +76,8 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 | Validation Images | 53 |
 | Ground-Truth Boxes | 419 |
 | Total Predictions | 178 |
+
+> **Historical baseline:** The original pre-fix model and pseudo-label split scored **0.677** F1 @ IoU=0.50 on the same 53-image validation split (mF1@0.5–0.95 = 0.5156, 152 GT boxes, 111 predictions). Those labels were affected by the polygon-scaling bug, so that score is superseded by the corrected results above and is reproducible only from the earlier commit history, not from the current `evaluate.py` run.
 
 ### Per-Threshold Performance
 
@@ -92,11 +96,13 @@ The training data provides **no ground-truth damage labels** — only belt ROI (
 
 ### Interpreting the Metrics
 
-> **For this use case, IoU=0.50 is the deployment threshold.** The goal is to alert a human inspector about potential defects — tight pixel-perfect localization (IoU=0.90+) is not required. At the practical threshold of 0.50, the system achieves **F1=0.50** with **84% precision**, meaning flagged regions generally contain damage at the cost of lower recall.
+> **For this use case, IoU=0.50 is the deployment threshold.** The goal is to alert a human inspector about potential defects — tight pixel-perfect localization (IoU=0.90+) is not required. At the practical threshold of 0.50, the system achieves **F1=0.50** with **84% precision** and **36% recall**.
+>
+> The 84% precision is measured against CV-generated pseudo-labels using class-agnostic bounding-box matching; it does **not** mean that 84% of flagged regions are confirmed real damage. Precision here reflects agreement with noisy heuristic annotations, not verified ground truth, and every alert still requires human inspection.
 > 
 > The mF1@0.5-0.95 metric (0.31) averages across all thresholds including strict ones. The drop at higher IoU thresholds reflects the difficulty of precise bounding box localization with noisy CV-generated pseudo-labels, not a failure mode relevant to deployment.
 >
-> Metrics are reported on the held-out validation split using the corrected pseudo-label dataset. The bundled `model_weights/best.pt` was retrained as YOLOv8n at 320px for 12 epochs after fixing the polygon-scaling bug; higher-resolution/full-epoch training via `train.py` is expected to improve these results further.
+> The bundled `model_weights/best.pt` was retrained as YOLOv8n at 320px for 12 epochs after fixing the polygon-scaling bug; higher-resolution/full-epoch training via `train.py` is expected to improve these results further.
 
 ## Technical Highlights
 
@@ -139,7 +145,7 @@ belt_damage_detection/
 ├── LICENSE                  # MIT License
 ├── model_weights/
 │   └── best.pt              # Trained model (5.9MB)
-├── outputs/                 # 359 annotated images + JSON detections
+├── outputs/                 # 359 annotated raw images + JSON detections
 ├── dataset_v2/              # Prepared YOLO dataset
 ├── training_data/           # Raw images + belt ROI labels
 └── docs/                    # Sample images for documentation
